@@ -18,6 +18,8 @@ struct Job {
     title: String,
     receiver: std::sync::mpsc::Receiver<JobMessage>,
     started: std::time::Instant,
+    /// Se pide parar; solo lo atienden los procesos que esperan (el proveedor manual).
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
 }
 
 enum JobMessage {
@@ -29,6 +31,25 @@ pub struct JobOutput {
     pub model: Model,
     /// Imágenes del proceso para enseñarlas (recorte, análisis…).
     pub images: Vec<(String, image::RgbaImage)>,
+    pub origin: Option<crate::project::Origen>,
+}
+
+/// Cómo crear un personaje desde imágenes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Route {
+    /// Un servicio de IA genera la malla (hoja de ruta V2).
+    Service,
+    /// Ajuste de Base_Female, sin conexión (solo de pie, de frente y de cuerpo entero).
+    Template,
+}
+
+/// Lo elegido en la ventana «Crear personaje desde imagen».
+pub struct CreateChoice {
+    pub show: bool,
+    pub route: Route,
+    /// Índice en `proveedor::SERVICIOS`.
+    pub service: usize,
+    pub options: crate::proveedor::Opciones,
 }
 
 /// Paneles que se pueden sacar a una ventana propia.
@@ -94,6 +115,9 @@ pub struct App {
     pub job_log: Vec<String>,
     pub job_images: Vec<(String, egui::TextureHandle)>,
     pub show_job_window: bool,
+    /// De dónde salió el personaje abierto (se guarda con el proyecto).
+    pub origin: Option<crate::project::Origen>,
+    pub create: CreateChoice,
     /// Paneles en su propia ventana, y peticiones de sacarlos o devolverlos.
     pub detached: [bool; 2],
     pub panel_requests: Vec<(Panel, bool)>,
@@ -140,6 +164,8 @@ impl App {
             job_log: Vec::new(),
             job_images: Vec::new(),
             show_job_window: false,
+            origin: None,
+            create: CreateChoice { show: false, route: Route::Service, service: 0, options: Default::default() },
             detached: [false; 2],
             panel_requests: Vec::new(),
             status: "Arrastra un modelo .glb, .gltf o .vrm a la ventana, o usa Abrir modelo".into(),
@@ -179,6 +205,7 @@ impl App {
         }
         self.hair = crate::hair::HairSim::new(&model);
         let project = crate::project::read(&model);
+        self.origin = project.as_ref().and_then(|p| p.origen.clone());
         self.model = Some(model);
         self.path = path.map(Path::to_path_buf);
         self.frame(Shot::Full);
@@ -196,39 +223,78 @@ impl App {
     pub fn start_from_images(&mut self, images: Vec<std::path::PathBuf>) {
         let first = images.first().and_then(|p| p.file_name()).and_then(|n| n.to_str()).unwrap_or("la imagen").to_string();
         let title = if images.len() > 1 { format!("Personaje desde {} imágenes", images.len()) } else { format!("Personaje desde {first}") };
-        self.start_job(title, move |progress| {
+        self.start_job(title, false, move |progress, _| {
             let result = crate::pipeline::from_images(&images, &crate::pipeline::default_base(), progress)?;
             let mut shown = Vec::new();
             for (name, cutout, analysis) in result.images {
                 shown.push((name, cutout));
                 shown.push(("partes y proporciones".into(), analysis));
             }
-            Ok(JobOutput { model: result.model, images: shown })
+            let origin = crate::project::Origen {
+                ruta: "plantilla".into(),
+                imagenes: images.iter().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string()).collect(),
+                ..Default::default()
+            };
+            Ok(JobOutput { model: result.model, images: shown, origin: Some(origin) })
         });
     }
 
-    /// Lanza en segundo plano la ruta de mallas de IA con esa malla.
-    pub fn start_from_ai_mesh(&mut self, mesh: std::path::PathBuf) {
+    /// Lanza en segundo plano la ruta de mallas de IA con esa malla. `origin`: el del personaje
+    /// que se rehace, si es eso (se conserva el servicio y las imágenes).
+    pub fn start_from_ai_mesh(&mut self, mesh: std::path::PathBuf, origin: Option<crate::project::Origen>) {
         let title = format!("Preparando {}", mesh.file_name().and_then(|n| n.to_str()).unwrap_or("la malla"));
-        self.start_job(title, move |progress| {
+        self.start_job(title, false, move |progress, _| {
             let model = crate::pipeline::from_ai_mesh(&mesh, &crate::pipeline::default_base(), &[], progress)?;
-            Ok(JobOutput { model, images: Vec::new() })
+            let origin = origin.unwrap_or_else(|| crate::project::Origen { ruta: "malla".into(), malla_original: mesh.display().to_string(), ..Default::default() });
+            Ok(JobOutput { model, images: Vec::new(), origin: Some(origin) })
         });
     }
 
-    fn start_job(&mut self, title: String, work: impl FnOnce(&dyn Fn(String)) -> Result<JobOutput> + Send + 'static) {
+    /// Lanza en segundo plano la ruta de servicio con lo elegido en `create`: abre la web del
+    /// servicio, espera la malla en Descargas y la prepara.
+    pub fn start_from_service(&mut self, images: Vec<std::path::PathBuf>) {
+        let service = &crate::proveedor::SERVICIOS[self.create.service.min(crate::proveedor::SERVICIOS.len() - 1)];
+        let options = self.create.options.clone();
+        let title = format!("Personaje con {}", service.nombre);
+        self.start_job(title, true, move |progress, cancel| {
+            let provider = crate::proveedor::Manual::new(service);
+            let (model, origin) = crate::pipeline::from_service(&provider, &images, &options, &crate::pipeline::default_base(), progress, cancel)?;
+            Ok(JobOutput { model, images: Vec::new(), origin: Some(origin) })
+        });
+    }
+
+    /// La malla original del personaje abierto, si sigue en el disco.
+    pub fn original_mesh(&self) -> Option<std::path::PathBuf> {
+        let path = std::path::PathBuf::from(&self.origin.as_ref()?.malla_original);
+        path.is_file().then_some(path)
+    }
+
+    /// Pide parar el proceso en marcha, si se puede.
+    pub fn cancel_job(&mut self) {
+        if let Some(cancel) = self.job.as_ref().and_then(|j| j.cancel.as_ref()) {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn job_cancelable(&self) -> bool {
+        self.job.as_ref().is_some_and(|j| j.cancel.is_some())
+    }
+
+    fn start_job(&mut self, title: String, cancelable: bool, work: impl FnOnce(&dyn Fn(String), &std::sync::atomic::AtomicBool) -> Result<JobOutput> + Send + 'static) {
         if self.job.is_some() {
             return;
         }
         let (sender, receiver) = std::sync::mpsc::channel();
         let repaint = self.egui_ctx.clone();
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = cancel.clone();
         std::thread::spawn(move || {
             let lines = sender.clone();
             let progress = move |line: String| {
                 let _ = lines.send(JobMessage::Line(line));
                 repaint.request_repaint();
             };
-            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&progress)))
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(&progress, &flag)))
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("el proceso falló de forma inesperada")));
             let _ = sender.send(JobMessage::Done(result));
         });
@@ -236,7 +302,7 @@ impl App {
         self.job_log = vec![title.clone()];
         self.job_images.clear();
         self.show_job_window = true;
-        self.job = Some(Job { title, receiver, started: std::time::Instant::now() });
+        self.job = Some(Job { title, receiver, started: std::time::Instant::now(), cancel: cancelable.then_some(cancel) });
     }
 
     /// Recoge lo que haya mandado el proceso en marcha; al terminar, pone el personaje en el
@@ -270,6 +336,7 @@ impl App {
                     })
                     .collect();
                 self.set_model(output.model, None);
+                self.origin = output.origin;
                 let line = format!("{title}: listo en {seconds:.0} s. Guárdalo con «Guardar proyecto» o «Exportar».");
                 self.job_log.push(line.clone());
                 self.status = line;
@@ -332,6 +399,7 @@ impl App {
                 pitch: self.camera.pitch,
             }),
             layers,
+            origen: self.origin.clone(),
         }
     }
 

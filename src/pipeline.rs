@@ -5,6 +5,7 @@
 //!   pintura, cara, pelo y falda).
 //! - `from_ai_mesh`: una malla de IA de una pieza (como las de SupaVoxel) → personaje por capas y
 //!   riggeado (reducción con Blender si es muy densa, segmentación, rig, pelo, falda y cara).
+//! - `from_service`: imágenes → malla de un servicio de IA (ver `proveedor`) → `from_ai_mesh`.
 
 use crate::model::Model;
 use anyhow::Result;
@@ -228,6 +229,32 @@ pub fn from_ai_mesh(mesh: &Path, base: &Path, props: &[crate::rig::Prop], progre
     progress("5/5 cara…".into());
     face(&mut model, progress);
     Ok(model)
+}
+
+/// Imágenes → malla generada por un servicio → personaje. Devuelve también el origen, con la
+/// copia local de la malla para rehacerlo sin pagar otra generación.
+pub fn from_service(
+    proveedor: &dyn crate::proveedor::Proveedor,
+    imagenes: &[PathBuf],
+    opciones: &crate::proveedor::Opciones,
+    base: &Path,
+    progress: &dyn Fn(String),
+    cancelar: &std::sync::atomic::AtomicBool,
+) -> Result<(Model, crate::project::Origen)> {
+    let malla = proveedor.generar(imagenes, opciones, progress, cancelar)?;
+    progress("2/2 preparando la malla: capas, esqueleto, pelo, falda y cara".into());
+    let mut model = from_ai_mesh(&malla, base, &[], progress)?;
+    if let Some(nombre) = imagenes.first().and_then(|p| p.file_stem()).and_then(|s| s.to_str()) {
+        model.name = nombre.to_string();
+    }
+    let origen = crate::project::Origen {
+        ruta: "servicio".into(),
+        proveedor: proveedor.id(),
+        opciones: opciones.clone(),
+        imagenes: imagenes.iter().map(|p| std::fs::canonicalize(p).unwrap_or_else(|_| p.clone()).display().to_string()).collect(),
+        malla_original: malla.display().to_string(),
+    };
+    Ok((model, origen))
 }
 
 fn strands(report: &crate::hair::Report, progress: &dyn Fn(String)) {

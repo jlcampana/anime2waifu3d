@@ -14,6 +14,7 @@ mod physics;
 mod pipeline;
 mod pose;
 mod project;
+mod proveedor;
 mod renderer;
 mod rig;
 mod segment;
@@ -388,8 +389,11 @@ fn render_frame(app: &mut App, window: &Window, insets: &mut (f32, f32), selecte
                 if let Some(path) = paths.first() {
                     match request {
                         Request::Open => app.open(path),
-                        Request::FromImage => app.start_from_images(paths.clone()),
-                        Request::FromMesh => app.start_from_ai_mesh(path.clone()),
+                        Request::FromImage => match app.create.route {
+                            app::Route::Service => app.start_from_service(paths.clone()),
+                            app::Route::Template => app.start_from_images(paths.clone()),
+                        },
+                        Request::FromMesh => app.start_from_ai_mesh(path.clone(), None),
                         Request::SaveProject => app.save_project(path),
                         Request::Export(format, only_visible) => app.export(path, format, only_visible),
                     }
@@ -415,6 +419,7 @@ fn render_frame(app: &mut App, window: &Window, insets: &mut (f32, f32), selecte
             })
         });
         job_window(ctx, app);
+        create_window(ctx, app, &mut request, dialog_open);
         let right = (!app.detached[Panel::Layers.index()]).then(|| {
             egui::SidePanel::right("capas").default_width(260.0).show(ctx, |ui| {
                 layers_panel(ui, app, selected);
@@ -486,9 +491,13 @@ fn job_window(ctx: &egui::Context, app: &mut App) {
     let mut open = app.show_job_window;
     egui::Window::new("Proceso").open(&mut open).default_width(520.0).show(ctx, |ui| {
         if let Some((title, seconds)) = app.job_running() {
+            let title = title.to_string();
             ui.horizontal(|ui| {
                 ui.spinner();
                 ui.label(format!("{title} ({seconds:.0} s)"));
+                if app.job_cancelable() && ui.button("Cancelar").clicked() {
+                    app.cancel_job();
+                }
             });
         }
         if !app.job_images.is_empty() {
@@ -510,6 +519,67 @@ fn job_window(ctx: &egui::Context, app: &mut App) {
         });
     });
     app.show_job_window = open;
+}
+
+/// Ventana «Crear personaje desde imagen»: elegir la ruta (servicio o plantilla) y, después,
+/// las imágenes.
+fn create_window(ctx: &egui::Context, app: &mut App, request: &mut Option<Request>, dialog_open: bool) {
+    if !app.create.show {
+        return;
+    }
+    let mut open = true;
+    let mut close = false;
+    egui::Window::new("Crear personaje desde imagen").open(&mut open).collapsible(false).default_width(420.0).show(ctx, |ui| {
+        let busy = app.job_running().is_some() || dialog_open;
+        let create = &mut app.create;
+        ui.radio_value(&mut create.route, app::Route::Service, "Con un servicio de IA (recomendado)");
+        if create.route == app::Route::Service {
+            ui.indent("servicio", |ui| {
+                egui::ComboBox::from_label("Servicio")
+                    .selected_text(proveedor::SERVICIOS[create.service].nombre)
+                    .show_ui(ui, |ui| {
+                        for (i, service) in proveedor::SERVICIOS.iter().enumerate() {
+                            ui.selectable_value(&mut create.service, i, service.nombre);
+                        }
+                    });
+                let service = &proveedor::SERVICIOS[create.service];
+                ui.small(service.nota);
+                ui.horizontal(|ui| {
+                    ui.checkbox(&mut create.options.low_poly, "Pedir low poly");
+                    ui.add_enabled(create.options.low_poly, egui::DragValue::new(&mut create.options.caras).range(500..=50_000).speed(100).suffix(" caras"));
+                });
+                ui.label(
+                    "La app no envía nada: abre la web del servicio, tú subes las imágenes y descargas el modelo en GLB. \
+                     La app lo recoge de la carpeta de Descargas y lo prepara (capas, esqueleto, pelo y cara).",
+                );
+                ui.small(format!("Descargas: {}", proveedor::carpeta_descargas().display()));
+            });
+        }
+        ui.radio_value(&mut create.route, app::Route::Template, "Con la plantilla local, sin conexión");
+        if create.route == app::Route::Template {
+            ui.indent("plantilla", |ui| {
+                ui.label("Ajusta el cuerpo base a la imagen. Solo funciona con personajes de pie, de frente y de cuerpo entero. Unos 25 s por imagen.");
+            });
+        }
+        ui.separator();
+        ui.add_enabled_ui(!busy, |ui| {
+            ui.horizontal(|ui| {
+                if ui.button("Elegir imágenes…").clicked() {
+                    *request = Some(Request::FromImage);
+                    close = true;
+                }
+                if app.create.route == app::Route::Service
+                    && ui.button("Solo esperar la descarga").on_hover_text("Sin elegir imágenes aquí: las subes en la web directamente").clicked()
+                {
+                    app.start_from_service(Vec::new());
+                    close = true;
+                }
+            });
+        });
+    });
+    if !open || close {
+        app.create.show = false;
+    }
 }
 
 /// Botón para sacar el panel a su propia ventana, o para devolverlo a la principal.
@@ -537,14 +607,17 @@ fn view_panel(ui: &mut egui::Ui, app: &mut App, request: &mut Option<Request>, f
             if ui.button("Ver el proceso").clicked() {
                 app.show_job_window = true;
             }
+            if app.job_cancelable() && ui.button("Cancelar").clicked() {
+                app.cancel_job();
+            }
         }
         None => {
             if ui
                 .button("Personaje desde imagen…")
-                .on_hover_text("Una o varias ilustraciones del mismo personaje: la mejor de cuerpo entero y de frente da la figura y el frente; una de espaldas, si la hay, la espalda. Unos 25 s por imagen.")
+                .on_hover_text("Con un servicio de IA que genera la malla (en el navegador) o con la plantilla local, sin conexión.")
                 .clicked()
             {
-                *request = Some(Request::FromImage);
+                app.create.show = true;
             }
             if ui
                 .button("Preparar malla de IA…")
@@ -552,6 +625,16 @@ fn view_panel(ui: &mut egui::Ui, app: &mut App, request: &mut Option<Request>, f
                 .clicked()
             {
                 *request = Some(Request::FromMesh);
+            }
+            if let Some(mesh) = app.original_mesh() {
+                if ui
+                    .button("Rehacer desde la malla original")
+                    .on_hover_text(format!("Vuelve a sacar capas, esqueleto, pelo y cara de {}, sin generar otra malla", mesh.display()))
+                    .clicked()
+                {
+                    let origin = app.origin.clone();
+                    app.start_from_ai_mesh(mesh, origin);
+                }
             }
             if !app.job_log.is_empty() && ui.button("Ver el último proceso").clicked() {
                 app.show_job_window = true;
@@ -930,21 +1013,54 @@ fn run_analyze(args: &[String]) -> anyhow::Result<()> {
 /// ajusta el cuerpo base y le pinta la imagen. Deja al lado el recorte (`_recorte.png`) y la
 /// imagen del análisis (`_analisis.png`).
 fn run_image(args: &[String]) -> anyhow::Result<()> {
+    const USAGE: &str = "uso: imagen IMAGEN [IMAGEN…] SALIDA.glb [--base Base_Female.vrm] \
+                         [--proveedor manual:SERVICIO [--low-poly CARAS] [--descargas CARPETA] [--sin-navegador]]";
     let mut files = Vec::new();
     let mut base = pipeline::default_base();
+    let mut service = None;
+    let mut options = proveedor::Opciones::default();
+    let mut downloads = None;
+    let mut browser = true;
     let mut it = args.iter();
     while let Some(arg) = it.next() {
-        if arg == "--base" {
-            base = it.next().ok_or_else(|| anyhow::anyhow!("falta el modelo base"))?.into();
-        } else {
-            files.push(arg.clone());
+        let mut value = || it.next().cloned().ok_or_else(|| anyhow::anyhow!("falta el valor de {arg}\n{USAGE}"));
+        match arg.as_str() {
+            "--base" => base = value()?.into(),
+            "--proveedor" => {
+                let name = value()?;
+                let id = name.strip_prefix("manual:").unwrap_or(&name);
+                let names: Vec<&str> = proveedor::SERVICIOS.iter().map(|s| s.id).collect();
+                service = Some(proveedor::servicio(id).ok_or_else(|| anyhow::anyhow!("servicio desconocido: {id} (hay {})", names.join(", ")))?);
+            }
+            "--low-poly" => {
+                options.low_poly = true;
+                options.caras = value()?.parse()?;
+            }
+            "--descargas" => downloads = Some(std::path::PathBuf::from(value()?)),
+            "--sin-navegador" => browser = false,
+            _ => files.push(arg.clone()),
         }
     }
-    anyhow::ensure!(files.len() >= 2, "uso: imagen IMAGEN [IMAGEN…] SALIDA.glb [--base Base_Female.vrm]");
+    let minimum = if service.is_some() { 1 } else { 2 };
+    anyhow::ensure!(files.len() >= minimum, "{USAGE}");
     let output = std::path::Path::new(files.last().unwrap());
     let inputs: Vec<std::path::PathBuf> = files[..files.len() - 1].iter().map(std::path::PathBuf::from).collect();
     let stem = output.with_extension("");
     let start = std::time::Instant::now();
+    if let Some(service) = service {
+        let mut provider = proveedor::Manual::new(service);
+        provider.abrir_navegador = browser;
+        if let Some(downloads) = downloads {
+            provider.descargas = downloads;
+        }
+        let cancel = std::sync::atomic::AtomicBool::new(false);
+        let (model, origin) = pipeline::from_service(&provider, &inputs, &options, &base, &|line| println!("{line}"), &cancel)?;
+        // Como proyecto, para que guarde el origen (y «Rehacer desde la malla original» funcione).
+        let state = project::Project::with_origin(origin);
+        project::save(&model, &state, output)?;
+        println!("-> {} en {:.1} s", output.display(), start.elapsed().as_secs_f32());
+        return Ok(());
+    }
     let result = pipeline::from_images(&inputs, &base, &|line| println!("{line}"))?;
     for (i, (_, cutout, analysis)) in result.images.iter().enumerate() {
         let suffix = if result.images.len() > 1 { format!("_{}", i + 1) } else { String::new() };
@@ -1050,6 +1166,47 @@ fn run_hair(args: &[String]) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// `anime2waifu3d info MALLA`: lo que se mide de una malla en la fase 1 de la hoja de ruta V2
+/// (triángulos, texturas, partes, esqueleto y tamaño). Con `--tabla`, una fila para la tabla de
+/// `docs/investigacion.md`.
+fn run_info(args: &[String]) -> anyhow::Result<()> {
+    let table = args.iter().any(|a| a == "--tabla");
+    let files: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let [input] = files.as_slice() else { anyhow::bail!("uso: info MALLA.glb [--tabla]") };
+    let path = std::path::Path::new(input.as_str());
+    let model = model::Model::load(path)?;
+    let vertices: usize = model.layers.iter().flat_map(|l| &l.primitives).map(|p| p.vertices.len()).sum();
+    let meshes = model.layers.iter().filter(|l| !l.primitives.is_empty()).count();
+    let textures: Vec<String> = model.textures.iter().map(|t| format!("{}×{}", t.width, t.height)).collect();
+    let bones = model.skeleton.as_ref().map_or(0, |s| s.bones.len());
+    let (low, high) = model.bounds(false).ok_or_else(|| anyhow::anyhow!("la malla está vacía"))?;
+    let size = high - low;
+    let megabytes = std::fs::metadata(path).map_or(0.0, |m| m.len() as f64 / 1e6);
+    if table {
+        println!(
+            "| {} | {} | {} | {} | {} | {} | {:.2} |",
+            path.file_name().and_then(|n| n.to_str()).unwrap_or(""),
+            model.triangle_count(),
+            meshes,
+            model.materials.len(),
+            if textures.is_empty() { "ninguna".into() } else { textures.join(", ") },
+            if bones > 0 { format!("{bones} huesos") } else { "no".into() },
+            size.y / size.x.max(1e-6),
+        );
+        return Ok(());
+    }
+    println!("archivo      {} ({megabytes:.1} MB)", path.display());
+    println!("triángulos   {}", model.triangle_count());
+    println!("vértices     {vertices}");
+    println!("mallas       {meshes}");
+    println!("materiales   {}", model.materials.len());
+    println!("texturas     {}", if textures.is_empty() { "ninguna".into() } else { textures.join(", ") });
+    println!("esqueleto    {}", if bones > 0 { format!("{bones} huesos") } else { "no".into() });
+    println!("tamaño       {:.3} de ancho × {:.3} de alto × {:.3} de fondo", size.x, size.y, size.z);
+    println!("alto/ancho   {:.2} (de pie con los brazos caídos suele dar 2,5–4; en pose T o A, 1–1,5)", size.y / size.x.max(1e-6));
+    Ok(())
+}
+
 fn main() {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -1111,6 +1268,13 @@ fn main() {
     }
     if args.first().map(String::as_str) == Some("hair") {
         if let Err(error) = run_hair(&args[1..]) {
+            eprintln!("{error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
+    if args.first().map(String::as_str) == Some("info") {
+        if let Err(error) = run_info(&args[1..]) {
             eprintln!("{error:#}");
             std::process::exit(1);
         }

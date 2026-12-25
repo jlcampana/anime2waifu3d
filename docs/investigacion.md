@@ -407,6 +407,55 @@ Petición del usuario: que los paneles puedan salir del marco de la aplicación.
 - La ventana principal deja de reservar el hueco del panel que está fuera.
 - No se usa el sistema de *viewports* de egui, porque nuestra integración winit+wgpu no lo implementa. Son ventanas winit independientes.
 
+## 6m. Hoja de ruta V2, fases 1 y 2: servicios de imagen a 3D (2026-11-27)
+
+Tras el fracaso de la ruta de plantilla con imágenes en pose tumbada e inclinada (`fracaso/FRACASO.md`), una IA externa genera la malla y nuestra ruta `from_ai_mesh` hace el resto. Plan completo en `HOJA_RUTA_V2.md`.
+
+### Fase 1: estado de los servicios (búsqueda del 2026-11-27, sin cuenta)
+
+Datos de reseñas y de las páginas de precios; varias fuentes no coinciden. **Hay que comprobarlos en la web el día de la prueba.**
+
+| Servicio | Gratis | De pago | *Low poly* | Varias imágenes | Licencia y condiciones |
+| --- | --- | --- | --- | --- | --- |
+| **Tripo** | 200 créditos al mes; un modelo cuesta unos 25–55 | Starter 5 $/mes (750), Pro 20 $/mes (3 000); la API se paga aparte (≈0,20–0,30 $ por modelo) | «Smart Mesh» de 500 a 25 000 caras, **solo de pago** | Solo de pago | Lo gratuito es **público, no comercial** y con atribución; la propiedad es de Tripo |
+| **Meshy** | 100 créditos al mes, con atribución | Pro 20 $/mes (1 000); API: 20–30 créditos por modelo de varias imágenes | **Retirado el 30-10-2026** | Sí (API y web) | El nivel gratuito limita las descargas |
+| **Hunyuan3D** (`3d.hunyuan.tencent.com`) | 20 generaciones al día | — | — | Sí | La licencia de Tencent **excluye la UE, el Reino Unido y Corea del Sur**: hay que leer las condiciones de la web antes de usarla desde España |
+| **TRELLIS.2** (Space de Hugging Face) | Gratis, con cola y cuota de GPU compartida | — | No | No | MIT. En los foros del Space se habla de fallos al exportar |
+| **Rodin (Hyper3D)** | Generar es gratis | Descarga ≈1,50 $ por modelo, o suscripción de 24–30 $/mes | Sí | Sí | Lo gratuito no permite el uso libre |
+
+- **Grok (xAI) no genera mallas 3D** ni GLB. Solo hay anécdotas de Grok escribiendo código de Blender. Sirve como mucho para normalizar la pose con una imagen (paso 1 de la hoja de ruta).
+- Consecuencia para el *low poly*: Tripo es el único que lo tiene a mano, y solo de pago. **El modo *low poly* local (fase 4) gana importancia**: así no dependemos del servicio.
+
+Fuentes: [precios de Tripo](https://www.tripo3d.ai/product-doc/getting-started/pricing-credits), [reseña de Tripo](https://voyager.so/blog/tripo-ai-review), [precios de la API de Meshy](https://docs.meshy.ai/en/api/pricing), [comparativa de 2026](https://the3dai.com/best-image-to-3d-ai), [guía de generadores gratuitos](https://supavoxel.com/best/free-3d-model-generator), [Space de TRELLIS.2](https://huggingface.co/spaces/microsoft/TRELLIS.2).
+
+### Fase 1: herramientas para medir
+
+- **`anime2waifu3d info MALLA.glb [--tabla]`**: triángulos, vértices, mallas, materiales, texturas, esqueleto, tamaño y relación alto/ancho. Una relación de 2,5–4 indica de pie con los brazos caídos; de 1 a 1,5, pose T o A; menos, cortada o tumbada. Con `--tabla` saca la fila para la tabla de resultados.
+- **`scripts/evaluar_servicio.sh SERVICIO MALLA.glb [NOMBRE]`**: `info`, `preparar` con su tiempo, capturas de la malla original (de frente y de lado) y un montaje del personaje preparado: capas, textura, espalda, saludo, en jarras y primer plano feliz. Todo va a `assets/resultados/servicios/SERVICIO/NOMBRE/`. Comprobado con una malla de SupaVoxel.
+
+### Fase 2: el servicio dentro de la app
+
+- **`src/proveedor.rs`**:
+  - el *trait* `Proveedor` recibe imágenes y `Opciones` (*low poly* y caras) y devuelve un GLB local; comprueba la cancelación;
+  - `SERVICIOS` lleva los cinco con su web y una nota de condiciones.
+- **Proveedor `Manual`** (el único por ahora):
+  - **no envía nada**: abre la web con `xdg-open` y lista las imágenes para arrastrarlas;
+  - vigila la carpeta de Descargas (`xdg-user-dir DOWNLOAD`);
+  - se queda con el primer `.glb`, `.gltf`, `.vrm` o `.zip` nuevo cuando el navegador termina (sin `.part` ni `.crdownload` al lado y con el tamaño estable). Del `.zip` saca el GLB con `unzip`;
+  - copia la malla a `~/.local/share/anime2waifu3d/mallas/`. Espera como mucho una hora y se puede cancelar.
+- **Proveedor con API:** pendiente de que la fase 1 elija servicio.
+- `pipeline::from_service`: proveedor y después `from_ai_mesh`.
+- **Interfaz.** «Personaje desde imagen…» abre la ventana «Crear personaje desde imagen»:
+  - ruta: servicio (recomendada) o plantilla local;
+  - servicio, con su nota, y *low poly* con el número de caras;
+  - después, «Elegir imágenes…» o «Solo esperar la descarga».
+  - «Cancelar», en el panel y en la ventana «Proceso».
+- **Proyecto.** `Origen` en el proyecto: ruta, proveedor, opciones, imágenes (rutas absolutas) y malla original. Con eso, «Rehacer desde la malla original» vuelve a sacar capas, rig, pelo y cara sin otra generación. Los proyectos antiguos se abren igual (campo opcional).
+- **Línea de comandos:** `imagen [IMAGEN…] SALIDA.glb --proveedor manual:SERVICIO [--low-poly CARAS] [--descargas CARPETA] [--sin-navegador]`. Guarda un proyecto con el origen.
+- **Pruebas:**
+  - prueba automática del proveedor manual: ignora lo que ya había y lo que está a medio bajar, y atiende la cancelación;
+  - de principio a fin con una descarga simulada (la malla turquesa copiada a una carpeta de Descargas falsa, con `.part` y después renombrada): 90 s hasta el proyecto, con el origen guardado.
+
 ## 6b. Muelles de pecho (bouncing), de doa.player
 
 doa.player tiene medidos y verificados contra el juego tres modelos, de menos a más rico:

@@ -43,6 +43,22 @@ pub struct Project {
     pub auto_blink: bool,
     pub camera: Option<CameraState>,
     pub layers: Vec<LayerState>,
+    /// De dónde salió el personaje, para poder rehacerlo.
+    pub origen: Option<Origen>,
+}
+
+/// Cómo se creó el personaje.
+#[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
+#[serde(default)]
+pub struct Origen {
+    /// "servicio", "plantilla" o "malla".
+    pub ruta: String,
+    /// El proveedor de la malla ("manual:tripo"), si lo hubo.
+    pub proveedor: String,
+    pub opciones: crate::proveedor::Opciones,
+    pub imagenes: Vec<String>,
+    /// La malla de la que salió (copia local), para rehacer capas y rig sin otra generación.
+    pub malla_original: String,
 }
 
 #[derive(Serialize, Deserialize, Default, Debug, Clone, PartialEq)]
@@ -105,6 +121,26 @@ impl Format {
             "obj" => Some(Format::Obj),
             "fbx" => Some(Format::Fbx),
             _ => None,
+        }
+    }
+}
+
+impl Project {
+    /// Un proyecto recién creado con los valores de la app al arrancar y solo el origen (para la
+    /// línea de comandos, que no tiene visor).
+    pub fn with_origin(origen: Origen) -> Self {
+        Project {
+            version: VERSION,
+            view_mode: "tex".into(),
+            show_grid: true,
+            pose: "reposo".into(),
+            animation: "ninguna".into(),
+            bounce: 1.0,
+            hair_physics: true,
+            expression: "neutral".into(),
+            auto_blink: true,
+            origen: Some(origen),
+            ..Default::default()
         }
     }
 }
@@ -223,6 +259,15 @@ mod tests {
         };
         let back: Project = serde_json::from_value(serde_json::to_value(&project).unwrap()).unwrap();
         assert_eq!(back, project);
+    }
+
+    #[test]
+    fn origin_survives_json() {
+        let origen = Origen { ruta: "servicio".into(), proveedor: "manual:tripo".into(), malla_original: "/tmp/m.glb".into(), ..Default::default() };
+        let project = Project::with_origin(origen.clone());
+        let back: Project = serde_json::from_value(serde_json::to_value(&project).unwrap()).unwrap();
+        assert_eq!(back.origen, Some(origen));
+        assert!(back.hair_physics && back.auto_blink);
     }
 
     #[test]
